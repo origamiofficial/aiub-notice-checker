@@ -257,22 +257,41 @@ jobs:
         id: benchmark
         run: |
           NEW_VERSION="${{ steps.version.outputs.version }}"
-          START_EPOCH=$(date +%s%N)
+          MAX_NOTICES=500
+          MAX_PAGES=10
 
-          # Fetch 500 notices listing page from AIUB
-          LISTING_URL="https://www.aiub.edu/category/notices?pageNo=1&pageSize=500"
-          HTTP_CODE=$(curl -s -o /tmp/listing.html -w "%{http_code}" \
-            -H "User-Agent: aiub-notice-checker/${NEW_VERSION} (+https://github.com/origamiofficial/aiub-notice-checker)" \
-            -H "Accept: text/html" \
-            --max-time 60 \
-            "$LISTING_URL")
+          # Build once up front so the fetch loop runs the compiled binary directly
+          cargo build --release --bin benchmark
 
-          END_EPOCH=$(date +%s%N)
-          DURATION_MS=$(( (END_EPOCH - START_EPOCH) / 1000000 ))
+          # AIUB caps pageSize (200 verified Dec 2026), so fetch pages until
+          # 500 notices total, auto-detecting via the benchmark's parsed count.
+          # Each request asks only for the remaining notices (max 500).
+          DURATION_MS=0
+          PREV_COUNT=0
+          FILES=()
 
-          if [[ "$HTTP_CODE" -lt 200 || "$HTTP_CODE" -ge 400 ]]; then
-            echo "ERROR: HTTP $HTTP_CODE fetching listing page" >&2
-            cat > scrape-benchmark.json <<EOF
+          for (( page = 1; page <= MAX_PAGES; page++ )); do
+            PAGE_FILE="/tmp/listing-page${page}.html"
+            PAGE_SIZE=$(( MAX_NOTICES - PREV_COUNT ))
+            if [[ "$PAGE_SIZE" -gt 500 ]]; then
+              PAGE_SIZE=500
+            fi
+            LISTING_URL="https://www.aiub.edu/category/notices?pageNo=${page}&pageSize=${PAGE_SIZE}"
+
+            PAGE_START=$(date +%s%N)
+            HTTP_CODE=$(curl -s -o "$PAGE_FILE" -w "%{http_code}" \
+              -H "User-Agent: aiub-notice-checker/${NEW_VERSION} (+https://github.com/origamiofficial/aiub-notice-checker)" \
+              -H "Accept: text/html" \
+              --max-time 60 \
+              "$LISTING_URL" || true)
+            PAGE_END=$(date +%s%N)
+            DURATION_MS=$(( DURATION_MS + (PAGE_END - PAGE_START) / 1000000 ))
+            HTTP_CODE=$((10#${HTTP_CODE:-0}))
+
+            if [[ "$HTTP_CODE" -lt 200 || "$HTTP_CODE" -ge 400 ]]; then
+              if [[ "$page" -eq 1 ]]; then
+                echo "ERROR: HTTP $HTTP_CODE fetching listing page" >&2
+                cat > scrape-benchmark.json <<EOF
           {
             "version": "${NEW_VERSION}",
             "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
@@ -286,11 +305,25 @@ jobs:
             "notices": []
           }
           EOF
-            exit 1
-          fi
+                exit 1
+              fi
+              echo "WARN: HTTP $HTTP_CODE fetching page ${page}; keeping ${#FILES[@]} page(s) fetched so far" >&2
+              break
+            fi
 
-          # Run our compiled Rust benchmark parser on the fetched HTML
-          cargo run --release --bin benchmark -- /tmp/listing.html "${NEW_VERSION}" "${DURATION_MS}" scrape-benchmark.json
+            FILES+=("$PAGE_FILE")
+            # Guard exit status so a threshold miss does not abort mid-loop
+            target/release/benchmark "${FILES[@]}" "${NEW_VERSION}" "${DURATION_MS}" scrape-benchmark.json || true
+
+            NOTICE_COUNT=$(grep -oP '"total_notices_scraped":\s*\K[0-9]+' scrape-benchmark.json | head -1)
+            NOTICE_COUNT=${NOTICE_COUNT:-0}
+            echo "Page ${page} (pageSize=${PAGE_SIZE}): HTTP ${HTTP_CODE}, ${NOTICE_COUNT} cumulative notices"
+
+            if [[ "$NOTICE_COUNT" -ge "$MAX_NOTICES" || "$NOTICE_COUNT" -eq "$PREV_COUNT" ]]; then
+              break
+            fi
+            PREV_COUNT="$NOTICE_COUNT"
+          done
 
           # Extract summary metrics from the generated JSON
           NOTICE_COUNT=$(grep -oP '"total_notices_scraped":\s*\K[0-9]+' scrape-benchmark.json | head -1)
