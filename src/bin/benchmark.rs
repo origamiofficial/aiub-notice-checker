@@ -43,6 +43,12 @@ struct BenchmarkReport {
 /// run (allocator warm-up) and any single slow outlier.
 pub const PARSE_RUNS: usize = 5;
 
+/// Minimum notices the benchmark page must yield. AIUB caps pageSize at
+/// 200 (verified 23 Dec 2026; the release workflow asks for 500), so the
+/// old >= 500 threshold failed every release. 100 still catches parser
+/// breakage while tolerating site pagination changes.
+pub const MIN_BENCHMARK_NOTICES: usize = 100;
+
 /// Median of a slice (upper median for even lengths). An empty slice
 /// returns 0 — the benchmark always passes `PARSE_RUNS` durations, so
 /// this is only a guard against an index panic, not a real signal.
@@ -117,7 +123,7 @@ fn main() {
         });
     }
 
-    let threshold_met = total_scraped >= 500;
+    let threshold_met = total_scraped >= MIN_BENCHMARK_NOTICES;
     let failure_count = if threshold_met { 0 } else { 1 };
 
     let timestamp = chrono::Utc::now().to_rfc3339();
@@ -161,8 +167,8 @@ fn main() {
 
     if !threshold_met {
         eprintln!(
-            "ERROR: Scraper benchmark failed — scraped {} notices, expected >= 500",
-            total_scraped
+            "ERROR: Scraper benchmark failed — scraped {} notices, expected >= {}",
+            total_scraped, MIN_BENCHMARK_NOTICES
         );
         process::exit(1);
     }
