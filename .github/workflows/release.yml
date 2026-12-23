@@ -477,7 +477,7 @@ jobs:
           ### Release Assets
           - \`worker-index.js\`: Compiled Cloudflare Worker JavaScript script
           - \`worker-bundle.zip\`: Complete compiled Worker bundle (JavaScript + WebAssembly + config)
-          - \`scrape-benchmark.json\`: Scraper benchmark containing all 500 notices
+          - \`scrape-benchmark.json\`: Scraper benchmark containing all ${NOTICE_COUNT} notices
 
           ### Scraper Benchmark
           - **Notices scraped:** ${NOTICE_COUNT}
@@ -499,7 +499,7 @@ jobs:
           NEW_VERSION="${{ steps.version.outputs.version }}"
 
           # Collect assets:
-          # 1. Benchmark json (with all 500 parsed notices)
+          # 1. Benchmark json (with all parsed notices)
           # 2. Worker bundle zip
           # 3. Compiled worker JavaScript entrypoint
           # 4. Compiled WebAssembly module (if present)
