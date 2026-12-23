@@ -61,30 +61,44 @@ pub fn median_u64(values: &mut [u64]) -> u64 {
     values[values.len() / 2]
 }
 
+fn split_args(args: &[String]) -> Option<(&[String], &str, u64, &str)> {
+    let [_, html_paths @ .., version, duration_ms, output_json_path] = args else {
+        return None;
+    };
+    if html_paths.is_empty() {
+        return None;
+    }
+    let duration_ms = duration_ms.parse().unwrap_or(0);
+    Some((
+        html_paths,
+        version.as_str(),
+        duration_ms,
+        output_json_path.as_str(),
+    ))
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 5 {
+    let Some((html_paths, version, duration_ms, output_json_path)) = split_args(&args) else {
         eprintln!(
-            "Usage: {} <html_path> <version> <duration_ms> <output_json_path>",
+            "Usage: {} <html_path>... <version> <duration_ms> <output_json_path>",
             args.first().map(String::as_str).unwrap_or("benchmark")
         );
         process::exit(1);
-    }
-
-    let html_path = &args[1];
-    let version = &args[2];
-    let duration_ms: u64 = args[3].parse().unwrap_or(0);
-    let output_json_path = &args[4];
-
-    let html = match fs::read_to_string(html_path) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("Failed to read HTML file at {}: {}", html_path, e);
-            process::exit(1);
-        }
     };
 
-    let html_size = html.len();
+    let mut html_pages: Vec<String> = Vec::with_capacity(html_paths.len());
+    for html_path in html_paths {
+        match fs::read_to_string(html_path) {
+            Ok(c) => html_pages.push(c),
+            Err(e) => {
+                eprintln!("Failed to read HTML file at {}: {}", html_path, e);
+                process::exit(1);
+            }
+        }
+    }
+
+    let html_size: usize = html_pages.iter().map(String::len).sum();
     // O2: time the parse itself, separately from the fetch. The fetch
     // duration arrives as an argument from the release workflow's curl
     // step; the parse runs here, PARSE_RUNS times, and the median is
@@ -93,7 +107,10 @@ fn main() {
     let mut raw_notices = Vec::new();
     for run_idx in 0..PARSE_RUNS {
         let started = Instant::now();
-        let parsed = parse_listing_html(&html);
+        let mut parsed = Vec::new();
+        for html in &html_pages {
+            parsed.extend(parse_listing_html(html));
+        }
         parse_durations_ms.push(started.elapsed().as_millis() as u64);
         if run_idx == 0 {
             raw_notices = parsed;
@@ -129,7 +146,7 @@ fn main() {
     let timestamp = chrono::Utc::now().to_rfc3339();
 
     let report = BenchmarkReport {
-        version: version.clone(),
+        version: version.to_string(),
         timestamp,
         total_notices_scraped: total_scraped,
         success_count: total_scraped,
@@ -176,7 +193,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::median_u64;
+    use super::{median_u64, split_args};
 
     #[test]
     fn median_odd_count() {
@@ -203,5 +220,63 @@ mod tests {
     fn median_empty_slice_returns_zero() {
         // Audit #20: the old indexing panicked on an empty slice.
         assert_eq!(median_u64(&mut []), 0);
+    }
+
+    #[test]
+    fn split_args_single_file() {
+        let args: Vec<String> = [
+            "benchmark",
+            "/tmp/listing.html",
+            "1.2.3",
+            "450",
+            "scrape-benchmark.json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let expected_paths = [String::from("/tmp/listing.html")];
+        assert_eq!(
+            split_args(&args),
+            Some((
+                expected_paths.as_slice(),
+                "1.2.3",
+                450,
+                "scrape-benchmark.json",
+            ))
+        );
+    }
+
+    #[test]
+    fn split_args_three_files() {
+        let args: Vec<String> = [
+            "benchmark",
+            "/tmp/p1.html",
+            "/tmp/p2.html",
+            "/tmp/p3.html",
+            "1.2.3",
+            "900",
+            "out.json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let expected_paths = [
+            String::from("/tmp/p1.html"),
+            String::from("/tmp/p2.html"),
+            String::from("/tmp/p3.html"),
+        ];
+        assert_eq!(
+            split_args(&args),
+            Some((expected_paths.as_slice(), "1.2.3", 900, "out.json"))
+        );
+    }
+
+    #[test]
+    fn split_args_too_few_args() {
+        let args: Vec<String> = ["benchmark", "/tmp/listing.html", "1.2.3", "450"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(split_args(&args), None);
     }
 }
