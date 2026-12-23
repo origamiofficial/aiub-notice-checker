@@ -668,7 +668,8 @@ mod scraper_tests {
     fn normalize_notice_url_slash_before_query_matches_plain_query() {
         let with_slash = normalize_notice_url("https://www.aiub.edu/notice/test/?a=1");
         let plain = normalize_notice_url("https://www.aiub.edu/notice/test?a=1");
-        assert_eq!(with_slash, "https://www.aiub.edu/notice/test?a=1");
+        // Query params on www.aiub.edu are stripped since the Dec 2026 cache-buster flood.
+        assert_eq!(with_slash, "https://www.aiub.edu/notice/test");
         assert_eq!(
             with_slash, plain,
             "one notice must not split into two links"
@@ -740,6 +741,44 @@ mod scraper_tests {
     fn normalize_aiub_url_backslash_to_forward_slash() {
         let url = normalize_aiub_url("\\notice\\backslash-test", "https://www.aiub.edu/", false);
         assert!(url.contains("notice/backslash-test"));
+    }
+
+    #[test]
+    fn normalize_aiub_url_strips_cache_buster_query_on_pdf() {
+        let out = normalize_aiub_url(
+            "https://www.aiub.edu/Files/Uploads/notice.pdf?v=4uv1s6jvpx8r",
+            crate::config::BASE_URL,
+            true,
+        );
+        assert_eq!(out, "https://www.aiub.edu/Files/Uploads/notice.pdf");
+    }
+
+    #[test]
+    fn normalize_aiub_url_collapses_varying_query_params_to_same_url() {
+        let base = "https://www.aiub.edu/Files/Uploads/notice.pdf";
+        let a = normalize_aiub_url(&format!("{base}?v=old"), crate::config::BASE_URL, true);
+        let b = normalize_aiub_url(&format!("{base}?v=new"), crate::config::BASE_URL, true);
+        let c = normalize_aiub_url(&format!("{base}?cb=123&t=9"), crate::config::BASE_URL, true);
+        assert_eq!(a, base);
+        assert_eq!(b, base);
+        assert_eq!(c, base);
+    }
+
+    #[test]
+    fn normalize_aiub_url_strips_trailing_slash_and_query_on_notice_slug() {
+        let out = normalize_aiub_url(
+            "https://www.aiub.edu/notice/exam-schedule/?v=4uv1s6jvpx8r",
+            crate::config::BASE_URL,
+            false,
+        );
+        assert_eq!(out, "https://www.aiub.edu/notice/exam-schedule");
+    }
+
+    #[test]
+    fn normalize_aiub_url_preserves_query_on_external_url() {
+        let url = "https://drive.google.com/file/d/ABC/view?id=1&v=2";
+        let out = normalize_aiub_url(url, crate::config::BASE_URL, true);
+        assert_eq!(out, url);
     }
 }
 
@@ -1522,7 +1561,9 @@ mod lib_tests {
 mod run_decision_tests {
     use crate::models::{Notice, NoticeRow};
     use crate::{
-        dispatch_deadline_exceeded, platform_notification, select_detail_targets, silent_sync_flags,
+        EditRunSample, dispatch_deadline_exceeded, evaluate_edit_flood, is_edit_kill_switch_active,
+        is_stale_notice, platform_notification, select_detail_targets, silent_sync_flags,
+        summarize_edit_diff,
     };
     use std::collections::HashMap;
 
@@ -1560,6 +1601,92 @@ mod run_decision_tests {
         let mut n = notice(url, title);
         n.detail_fetched = true;
         n
+    }
+
+    #[test]
+    fn silent_sync_absorbs_aiub_cache_buster_attachment_query() {
+        let mut r = row("https://www.aiub.edu/notice/1", "Notice Title");
+        r.tg_sent_at = Some("2026-12-01T00:00:00Z".to_string());
+        r.tg_last_notified_hash = Some("hash1".to_string());
+        r.fb_sent_at = Some("2026-12-01T00:00:00Z".to_string());
+        r.fb_last_notified_hash = Some("hash1".to_string());
+        r.detail_fetched_at = Some("2026-12-01T00:00:00Z".to_string());
+        r.body_text = "Body text".to_string();
+        r.attachments_json =
+            r#"["https://www.aiub.edu/Files/Uploads/notice.pdf?v=4uv1s6jvpx8r"]"#.to_string();
+
+        let mut item = fetched_notice("https://www.aiub.edu/notice/1", "Notice Title");
+        item.body_text = "Body text".to_string();
+        item.attachments = vec!["https://www.aiub.edu/Files/Uploads/notice.pdf".to_string()];
+        let att_json = item.attachments_json();
+
+        assert_eq!(
+            silent_sync_flags(&r, "Notice Title", &item, "hash2", &att_json, false),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn silent_sync_rejects_cache_buster_when_body_changed() {
+        let mut r = row("https://www.aiub.edu/notice/1", "Notice Title");
+        r.tg_sent_at = Some("2026-12-01T00:00:00Z".to_string());
+        r.tg_last_notified_hash = Some("hash1".to_string());
+        r.fb_sent_at = Some("2026-12-01T00:00:00Z".to_string());
+        r.fb_last_notified_hash = Some("hash1".to_string());
+        r.detail_fetched_at = Some("2026-12-01T00:00:00Z".to_string());
+        r.body_text = "Original body".to_string();
+        r.attachments_json =
+            r#"["https://www.aiub.edu/Files/Uploads/notice.pdf?v=4uv1s6jvpx8r"]"#.to_string();
+
+        let mut item = fetched_notice("https://www.aiub.edu/notice/1", "Notice Title");
+        item.body_text = "Updated body".to_string();
+        item.attachments = vec!["https://www.aiub.edu/Files/Uploads/notice.pdf".to_string()];
+        let att_json = item.attachments_json();
+
+        assert_eq!(
+            silent_sync_flags(&r, "Notice Title", &item, "hash2", &att_json, false),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn silent_sync_does_not_absorb_changed_external_attachment_query() {
+        let mut r = row("https://www.aiub.edu/notice/1", "Notice Title");
+        r.tg_sent_at = Some("2026-12-01T00:00:00Z".to_string());
+        r.tg_last_notified_hash = Some("hash1".to_string());
+        r.fb_sent_at = Some("2026-12-01T00:00:00Z".to_string());
+        r.fb_last_notified_hash = Some("hash1".to_string());
+        r.detail_fetched_at = Some("2026-12-01T00:00:00Z".to_string());
+        r.attachments_json = r#"["https://drive.google.com/file/d/ABC/view?id=1"]"#.to_string();
+
+        let mut item = fetched_notice("https://www.aiub.edu/notice/1", "Notice Title");
+        item.attachments = vec!["https://drive.google.com/file/d/ABC/view?id=2".to_string()];
+        let att_json = item.attachments_json();
+
+        assert_eq!(
+            silent_sync_flags(&r, "Notice Title", &item, "hash2", &att_json, false),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn silent_sync_handles_malformed_stored_attachments_json() {
+        let mut r = row("https://www.aiub.edu/notice/1", "Notice Title");
+        r.tg_sent_at = Some("2026-12-01T00:00:00Z".to_string());
+        r.tg_last_notified_hash = Some("hash1".to_string());
+        r.fb_sent_at = Some("2026-12-01T00:00:00Z".to_string());
+        r.fb_last_notified_hash = Some("hash1".to_string());
+        r.detail_fetched_at = Some("2026-12-01T00:00:00Z".to_string());
+        r.attachments_json = "not json".to_string();
+
+        let mut item = fetched_notice("https://www.aiub.edu/notice/1", "Notice Title");
+        item.attachments = vec!["https://www.aiub.edu/Files/Uploads/notice.pdf".to_string()];
+        let att_json = item.attachments_json();
+
+        assert_eq!(
+            silent_sync_flags(&r, "Notice Title", &item, "hash2", &att_json, false),
+            (false, false)
+        );
     }
 
     // ── Audit #2: dispatch-deadline buffer ───────────────────────────
@@ -1811,6 +1938,128 @@ mod run_decision_tests {
         assert!(
             !tg && !fb,
             "a genuine listing change is an edit, not a silent sync"
+        );
+    }
+
+    fn sample(checked: u32, edits: u32, stale_edits: u32) -> EditRunSample {
+        EditRunSample {
+            checked,
+            edits,
+            stale_edits,
+        }
+    }
+
+    #[test]
+    fn evaluate_edit_flood_triggers_on_two_run_suffix_without_dilution() {
+        let history = [sample(5, 0, 0), sample(5, 0, 0), sample(5, 4, 4)];
+        let trigger = evaluate_edit_flood(&history, sample(5, 4, 4));
+        assert_eq!(
+            trigger.map(|t| (t.runs, t.checked, t.edits, t.stale_edits)),
+            Some((2, 10, 8, 8))
+        );
+    }
+
+    #[test]
+    fn evaluate_edit_flood_triggers_on_three_run_suffix() {
+        let history = [sample(5, 3, 3), sample(5, 2, 2)];
+        let trigger = evaluate_edit_flood(&history, sample(5, 3, 3));
+        assert_eq!(
+            trigger.map(|t| (t.runs, t.checked, t.edits, t.stale_edits)),
+            Some((3, 15, 8, 8))
+        );
+    }
+
+    #[test]
+    fn evaluate_edit_flood_ignores_single_run_below_min_checked() {
+        assert_eq!(evaluate_edit_flood(&[], sample(5, 5, 5)), None);
+    }
+
+    #[test]
+    fn evaluate_edit_flood_allows_clustered_recent_edits() {
+        let history = [sample(5, 5, 0)];
+        assert_eq!(evaluate_edit_flood(&history, sample(5, 5, 0)), None);
+    }
+
+    #[test]
+    fn evaluate_edit_flood_triggers_branch_b_without_stale_edits() {
+        let history = [sample(5, 5, 0), sample(5, 5, 0)];
+        let trigger = evaluate_edit_flood(&history, sample(5, 4, 0));
+        assert_eq!(
+            trigger.map(|t| (t.runs, t.checked, t.edits, t.stale_edits)),
+            Some((3, 15, 14, 0))
+        );
+    }
+
+    #[test]
+    fn evaluate_edit_flood_ignores_sparse_legitimate_edits() {
+        let history = [sample(5, 1, 1), sample(5, 2, 2), sample(5, 0, 0)];
+        assert_eq!(evaluate_edit_flood(&history, sample(5, 2, 2)), None);
+    }
+
+    #[test]
+    fn evaluate_edit_flood_drops_old_runs_outside_window() {
+        let history = [
+            sample(5, 4, 4),
+            sample(5, 0, 0),
+            sample(5, 0, 0),
+            sample(5, 0, 0),
+        ];
+        assert_eq!(evaluate_edit_flood(&history, sample(5, 0, 0)), None);
+    }
+
+    #[test]
+    fn edit_kill_switch_active_only_for_matching_version() {
+        assert!(!is_edit_kill_switch_active(None, "6.6.0"));
+        assert!(is_edit_kill_switch_active(Some("6.6.0"), "6.6.0"));
+        assert!(!is_edit_kill_switch_active(Some("6.6.0"), "6.7.0"));
+        assert!(!is_edit_kill_switch_active(Some("6.7.0"), "6.6.0"));
+    }
+
+    #[test]
+    fn is_stale_notice_checks_threshold_and_handles_invalid_inputs() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-23T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert!(!is_stale_notice(Some("2026-12-10T12:00:00Z"), now, 14));
+        assert!(is_stale_notice(Some("2026-12-08T12:00:00Z"), now, 14));
+        assert!(!is_stale_notice(None, now, 14));
+        assert!(!is_stale_notice(Some("not a timestamp"), now, 14));
+    }
+
+    #[test]
+    fn summarize_edit_diff_reports_changed_fields() {
+        let base_row = row("https://www.aiub.edu/notice/1", "Title");
+        let mut attachments_notice = notice("https://www.aiub.edu/notice/1", "Title");
+        attachments_notice.attachments = vec!["https://www.aiub.edu/a.pdf".to_string()];
+        let attachments_diff = summarize_edit_diff(
+            &base_row,
+            &attachments_notice,
+            &attachments_notice.attachments_json(),
+        );
+        assert!(attachments_diff.contains("attachments changed"));
+        assert!(!attachments_diff.contains("title changed"));
+
+        let mut body_row = row("https://www.aiub.edu/notice/1", "Title");
+        body_row.body_text = "abc".to_string();
+        let mut body_notice = notice("https://www.aiub.edu/notice/1", "Title");
+        body_notice.body_text = "abcdefg".to_string();
+        let body_diff =
+            summarize_edit_diff(&body_row, &body_notice, &body_notice.attachments_json());
+        assert!(body_diff.contains("body +4 chars"));
+
+        let title_notice = notice("https://www.aiub.edu/notice/1", "Updated Title");
+        let title_diff =
+            summarize_edit_diff(&base_row, &title_notice, &title_notice.attachments_json());
+        assert!(title_diff.contains("title changed"));
+
+        let unchanged_notice = notice("https://www.aiub.edu/notice/1", "Title");
+        assert_eq!(
+            summarize_edit_diff(
+                &base_row,
+                &unchanged_notice,
+                &unchanged_notice.attachments_json(),
+            ),
+            "no visible field change (hash only)"
         );
     }
 }

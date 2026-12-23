@@ -1113,6 +1113,10 @@ pub fn normalize_aiub_url(raw_href: &str, base_url: &str, allow_external: bool) 
         if !stripped.is_empty() {
             parsed.set_path(&stripped);
         }
+        // Cache-buster query params on www.aiub.edu (e.g. `?v=...`, Dec 2026
+        // flood) must not change notice identity or content hash; external
+        // URLs keep their query string.
+        parsed.set_query(None);
     }
 
     let out = parsed.to_string();
