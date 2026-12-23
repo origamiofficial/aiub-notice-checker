@@ -1,6 +1,7 @@
 use chrono::{DateTime, Duration, Utc};
 use futures_util::future::{Either, select};
 use futures_util::stream::{self, StreamExt};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::pin::pin;
 use worker::{
@@ -25,16 +26,17 @@ mod tests;
 
 use config::{
     AIUB_OUTAGE_ALERT_THRESHOLD_MINS, AIUB_OUTAGE_ALERTED_KEY, AIUB_OUTAGE_DOWN_SINCE_KEY,
-    COLD_START_SEED_INCOMPLETE_KEY, DETAIL_FAILURE_ALERT_DEBOUNCE_HOURS,
+    BASE_URL, COLD_START_SEED_INCOMPLETE_KEY, DETAIL_FAILURE_ALERT_DEBOUNCE_HOURS,
     DETAIL_FAILURE_LAST_ALERT_KEY, DETAIL_FAILURE_MIN_SAMPLE, DETAIL_FAILURE_RATIO,
-    DETAIL_RETRY_COOLDOWN_MINUTES, DISPATCH_DEADLINE_BUFFER_SECS,
-    EMPTY_LISTING_ALERT_DEBOUNCE_HOURS, EMPTY_LISTING_ALERT_KEY, MAX_DETAIL_FETCHES_PER_RUN,
-    MIN_LISTING_DATE_COVERAGE, MIN_LISTING_DESC_COVERAGE, RUN_DEADLINE_SECS, Secrets,
-    TELEGRAM_AUTH_ALERT_DEBOUNCE_HOURS, TELEGRAM_AUTH_LAST_ALERT_KEY,
+    DETAIL_RETRY_COOLDOWN_MINUTES, DISPATCH_DEADLINE_BUFFER_SECS, EDIT_FLOOD_STALE_DAYS,
+    EDIT_FLOOD_WINDOW_KEY, EDIT_KILL_SWITCH_KEY, EMPTY_LISTING_ALERT_DEBOUNCE_HOURS,
+    EMPTY_LISTING_ALERT_KEY, MAX_DETAIL_FETCHES_PER_RUN, MIN_LISTING_DATE_COVERAGE,
+    MIN_LISTING_DESC_COVERAGE, RUN_DEADLINE_SECS, Secrets, TELEGRAM_AUTH_ALERT_DEBOUNCE_HOURS,
+    TELEGRAM_AUTH_LAST_ALERT_KEY,
 };
 use errors::AppError;
 use models::{D1Metrics, Notice, NoticeRow, format_notice_message, titles_equivalent};
-use scraper::{DetailFetchOutcome, ParsedDetail};
+use scraper::{DetailFetchOutcome, ParsedDetail, normalize_aiub_url};
 
 const DETAIL_CONCURRENCY: usize = 3;
 
@@ -491,6 +493,7 @@ async fn run_inner(env: &Env) -> worker::Result<()> {
     // Start a sequentially consistent D1 session anchored to the primary instance.
     let session = database.with_session(Some("first-primary"))?;
     let mut total_d1 = D1Metrics::default();
+    let (edit_paused, edit_history) = load_edit_kill_switch(&database, &session, &secrets).await;
 
     // O2: per-phase wall-time accounting for the Run Summary. Chrono
     // timestamps are used instead of std::time::Instant: this is
@@ -555,8 +558,22 @@ async fn run_inner(env: &Env) -> worker::Result<()> {
     let retry_cutoff_iso =
         (Utc::now() - Duration::minutes(DETAIL_RETRY_COOLDOWN_MINUTES)).to_rfc3339();
 
-    let detail_targets =
+    let mut detail_targets =
         select_detail_targets_traced(&unique_listing, &existing_map, &retry_cutoff_iso);
+    if edit_paused {
+        // While the kill switch is engaged, rolling re-checks of already-notified
+        // notices stop so stored rows stay clean; brand-new notices still get
+        // detail fetches and post normally.
+        console_warn!(
+            "[Edit Kill Switch] Edited posts are paused for version {}; skipping rolling re-checks.",
+            env!("CARGO_PKG_VERSION")
+        );
+        detail_targets.retain(|url| {
+            existing_map
+                .get(url)
+                .is_none_or(|row| row.tg_sent_at.is_none() && row.fb_sent_at.is_none())
+        });
+    }
 
     // 4. Fetch the selected detail pages with bounded concurrency and CPU budget awareness.
     let detail_results = fetch_detail_pages_phase(&detail_targets).await;
@@ -583,8 +600,8 @@ async fn run_inner(env: &Env) -> worker::Result<()> {
 
     let ReconcileOutcome {
         statements,
-        tg_notifications,
-        fb_notifications,
+        mut tg_notifications,
+        mut fb_notifications,
         silent_sync_links,
     } = reconcile_notices(
         &database,
@@ -594,6 +611,19 @@ async fn run_inner(env: &Env) -> worker::Result<()> {
         is_empty_db_seed,
     )?;
     let silent_backfills = silent_sync_links.len();
+    if !edit_paused && !is_empty_db_seed {
+        evaluate_and_apply_edit_flood(
+            &database,
+            &session,
+            &secrets,
+            &existing_map,
+            &detail_map,
+            &mut tg_notifications,
+            &mut fb_notifications,
+            &edit_history,
+        )
+        .await;
+    }
 
     // 6. Execute D1 batch upserts on the session, then the cold-start
     // seed and silent hash-sync writes.
@@ -1625,6 +1655,389 @@ pub(crate) fn select_detail_targets(
     }
 }
 
+// Rolling edit-flood detector and automatic kill switch (added after the
+// Dec 2026 cache-buster flood so any future false-edit storm pauses "[EDITED]"
+// re-posts until a new deployment resets the switch).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub(crate) struct EditRunSample {
+    pub checked: u32,
+    pub edits: u32,
+    pub stale_edits: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct EditKillSwitchState {
+    paused_version: String,
+    paused_at: String,
+    alert_sent: bool,
+    summary: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FloodTrigger {
+    pub runs: usize,
+    pub checked: u32,
+    pub edits: u32,
+    pub stale_edits: u32,
+}
+
+pub(crate) fn is_edit_kill_switch_active(
+    paused_version: Option<&str>,
+    current_version: &str,
+) -> bool {
+    paused_version == Some(current_version)
+}
+
+pub(crate) fn is_stale_notice(sent_at: Option<&str>, now: DateTime<Utc>, stale_days: i64) -> bool {
+    let Some(raw) = sent_at else {
+        return false;
+    };
+    let Ok(parsed) = DateTime::parse_from_rfc3339(raw) else {
+        return false;
+    };
+    now.signed_duration_since(parsed.with_timezone(&Utc)) > Duration::days(stale_days)
+}
+
+pub(crate) fn evaluate_edit_flood(
+    history: &[EditRunSample],
+    current: EditRunSample,
+) -> Option<FloodTrigger> {
+    let keep = history.len().min(3);
+    let mut window = Vec::with_capacity(keep + 1);
+    window.extend_from_slice(&history[history.len() - keep..]);
+    window.push(current);
+
+    let mut checked: u32 = 0;
+    let mut edits: u32 = 0;
+    let mut stale_edits: u32 = 0;
+
+    for (idx, sample) in window.iter().rev().enumerate() {
+        let runs = idx + 1;
+        checked = checked.saturating_add(sample.checked);
+        edits = edits.saturating_add(sample.edits);
+        stale_edits = stale_edits.saturating_add(sample.stale_edits);
+
+        if runs < 2 || checked < 10 {
+            continue;
+        }
+
+        let branch_a = edits >= 7
+            && edits.saturating_mul(100) >= checked.saturating_mul(50)
+            && stale_edits >= 5;
+        let branch_b = edits >= 14 && edits.saturating_mul(100) >= checked.saturating_mul(70);
+
+        if branch_a || branch_b {
+            return Some(FloodTrigger {
+                runs,
+                checked,
+                edits,
+                stale_edits,
+            });
+        }
+    }
+
+    None
+}
+
+pub(crate) fn summarize_edit_diff(
+    row: &NoticeRow,
+    item: &Notice,
+    attachments_json: &str,
+) -> String {
+    let mut parts = Vec::new();
+    if row.title != item.title {
+        parts.push("title changed".to_string());
+    }
+    if row.description != item.description {
+        parts.push("description changed".to_string());
+    }
+    if row.body_text != item.body_text {
+        let old_len = row.body_text.chars().count();
+        let new_len = item.body_text.chars().count();
+        if new_len >= old_len {
+            parts.push(format!("body +{} chars", new_len - old_len));
+        } else {
+            parts.push(format!("body -{} chars", old_len - new_len));
+        }
+    }
+    if row.attachments_json != attachments_json {
+        parts.push("attachments changed".to_string());
+    }
+
+    if parts.is_empty() {
+        "no visible field change (hash only)".to_string()
+    } else {
+        parts.join("; ")
+    }
+}
+
+async fn load_edit_kill_switch(
+    database: &D1Database,
+    session: &D1DatabaseSession,
+    secrets: &Secrets,
+) -> (bool, Vec<EditRunSample>) {
+    let states =
+        match db::get_app_states(session, &[EDIT_KILL_SWITCH_KEY, EDIT_FLOOD_WINDOW_KEY]).await {
+            Ok(states) => states,
+            Err(err) => {
+                console_warn!("[Edit Kill Switch] Failed to load state: {err}");
+                return (false, Vec::new());
+            }
+        };
+
+    let kill_switch_state = states.get(EDIT_KILL_SWITCH_KEY).and_then(|raw| {
+        match serde_json::from_str::<EditKillSwitchState>(raw) {
+            Ok(state) => Some(state),
+            Err(err) => {
+                console_warn!("[Edit Kill Switch] Failed to parse kill-switch state: {err}");
+                None
+            }
+        }
+    });
+
+    if let Some(mut state) = kill_switch_state {
+        let current_version = env!("CARGO_PKG_VERSION");
+        if !is_edit_kill_switch_active(Some(&state.paused_version), current_version) {
+            if let Err(err) = db::delete_app_state_keys(
+                database,
+                session,
+                &[EDIT_KILL_SWITCH_KEY, EDIT_FLOOD_WINDOW_KEY],
+            )
+            .await
+            {
+                console_warn!("[Edit Kill Switch] Failed to clear state on new deployment: {err}");
+            }
+            console_log!(
+                "[Edit Kill Switch] Auto-reset on deployment (paused on version {} at {}, now {}).",
+                state.paused_version,
+                state.paused_at,
+                current_version
+            );
+            return (false, Vec::new());
+        }
+
+        if !state.alert_sent {
+            match telegram::send_admin_alert(secrets, &state.summary).await {
+                Ok(true) => {
+                    state.alert_sent = true;
+                    match serde_json::to_string(&state) {
+                        Ok(serialized) => {
+                            if let Err(err) = db::set_app_state(
+                                database,
+                                session,
+                                EDIT_KILL_SWITCH_KEY,
+                                &serialized,
+                            )
+                            .await
+                            {
+                                console_warn!(
+                                    "[Edit Kill Switch] Failed to persist alert_sent state: {err}"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            console_warn!(
+                                "[Edit Kill Switch] Failed to serialize kill-switch state: {err}"
+                            );
+                        }
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    console_warn!("[Edit Kill Switch] Failed to retry admin alert: {err}");
+                }
+            }
+        }
+
+        return (true, Vec::new());
+    }
+
+    let history = states
+        .get(EDIT_FLOOD_WINDOW_KEY)
+        .and_then(
+            |raw| match serde_json::from_str::<Vec<EditRunSample>>(raw) {
+                Ok(samples) => Some(samples),
+                Err(err) => {
+                    console_warn!("[Edit Kill Switch] Failed to parse flood window: {err}");
+                    None
+                }
+            },
+        )
+        .unwrap_or_default();
+
+    (false, history)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_and_apply_edit_flood(
+    database: &D1Database,
+    session: &D1DatabaseSession,
+    secrets: &Secrets,
+    existing_map: &HashMap<String, NoticeRow>,
+    detail_map: &HashMap<String, Option<ParsedDetail>>,
+    tg_notifications: &mut Vec<dispatch::PendingNotification>,
+    fb_notifications: &mut Vec<dispatch::PendingNotification>,
+    history: &[EditRunSample],
+) {
+    let already_notified = |url: &str| {
+        existing_map
+            .get(url)
+            .is_some_and(|row| row.tg_sent_at.is_some() || row.fb_sent_at.is_some())
+    };
+
+    let checked = detail_map
+        .keys()
+        .filter(|url| already_notified(url))
+        .count() as u32;
+    if checked == 0 {
+        return;
+    }
+
+    let edit_urls: HashSet<String> = tg_notifications
+        .iter()
+        .chain(fb_notifications.iter())
+        .map(|n| n.notice.url.as_str())
+        .filter(|url| already_notified(url))
+        .map(ToOwned::to_owned)
+        .collect();
+
+    fn earliest_sent_at(row: &NoticeRow) -> Option<&str> {
+        match (row.tg_sent_at.as_deref(), row.fb_sent_at.as_deref()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    let now = Utc::now();
+    let edits = edit_urls.len() as u32;
+    let stale_edits = edit_urls
+        .iter()
+        .filter(|url| {
+            existing_map.get(url.as_str()).is_some_and(|row| {
+                is_stale_notice(earliest_sent_at(row), now, EDIT_FLOOD_STALE_DAYS)
+            })
+        })
+        .count() as u32;
+
+    let current = EditRunSample {
+        checked,
+        edits,
+        stale_edits,
+    };
+
+    match evaluate_edit_flood(history, current) {
+        None => {
+            let mut new_history = history.to_vec();
+            new_history.push(current);
+            if new_history.len() > 4 {
+                let drain_count = new_history.len() - 4;
+                new_history.drain(..drain_count);
+            }
+            match serde_json::to_string(&new_history) {
+                Ok(serialized) => {
+                    if let Err(err) =
+                        db::set_app_state(database, session, EDIT_FLOOD_WINDOW_KEY, &serialized)
+                            .await
+                    {
+                        console_warn!("[Edit Kill Switch] Failed to persist flood window: {err}");
+                    }
+                }
+                Err(err) => {
+                    console_warn!("[Edit Kill Switch] Failed to serialize flood window: {err}");
+                }
+            }
+        }
+        Some(trigger) => {
+            // Capture diagnostic examples before stripping edited notices from both queues.
+            let mut example_lines = Vec::new();
+            let mut seen_examples = HashSet::new();
+            for notif in tg_notifications.iter().chain(fb_notifications.iter()) {
+                if example_lines.len() >= 3 {
+                    break;
+                }
+                let url = notif.notice.url.as_str();
+                if !edit_urls.contains(url) || !seen_examples.insert(url) {
+                    continue;
+                }
+                if let Some(row) = existing_map.get(url) {
+                    let first_sent = earliest_sent_at(row).unwrap_or("unknown");
+                    let diff =
+                        summarize_edit_diff(row, &notif.notice, &notif.notice.attachments_json());
+                    example_lines.push(format!(
+                        "- {} ({}) first sent {}: {}",
+                        notif.notice.title, url, first_sent, diff
+                    ));
+                }
+            }
+
+            tg_notifications.retain(|n| !already_notified(&n.notice.url));
+            fb_notifications.retain(|n| !already_notified(&n.notice.url));
+
+            let paused_at = now.to_rfc3339();
+            let version = env!("CARGO_PKG_VERSION");
+            let mut summary_lines = vec![
+                format!(
+                    "[Edit Flood Kill Switch] Paused [EDITED] posts at {paused_at} (version {version})."
+                ),
+                format!(
+                    "Trigger: {} edited posts of {} checked over {} runs ({} on notices first sent over {} days ago). New notices still post. Deploy a fix and the switch resets automatically.",
+                    trigger.edits,
+                    trigger.checked,
+                    trigger.runs,
+                    trigger.stale_edits,
+                    EDIT_FLOOD_STALE_DAYS
+                ),
+            ];
+            summary_lines.extend(example_lines);
+            let summary = summary_lines.join("\n");
+
+            let mut state = EditKillSwitchState {
+                paused_version: version.to_string(),
+                paused_at,
+                alert_sent: false,
+                summary,
+            };
+
+            match telegram::send_admin_alert(secrets, &state.summary).await {
+                Ok(true) => {
+                    state.alert_sent = true;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    console_warn!("[Edit Kill Switch] Failed to send admin alert: {err}");
+                }
+            }
+
+            match serde_json::to_string(&state) {
+                Ok(serialized) => {
+                    if let Err(err) =
+                        db::set_app_state(database, session, EDIT_KILL_SWITCH_KEY, &serialized)
+                            .await
+                    {
+                        console_warn!(
+                            "[Edit Kill Switch] Failed to persist kill-switch state: {err}"
+                        );
+                    }
+                }
+                Err(err) => {
+                    console_warn!(
+                        "[Edit Kill Switch] Failed to serialize kill-switch state: {err}"
+                    );
+                }
+            }
+
+            console_warn!(
+                "[Edit Kill Switch] Engaged: {} edited posts of {} checked over {} runs ({} stale).",
+                trigger.edits,
+                trigger.checked,
+                trigger.runs,
+                trigger.stale_edits
+            );
+        }
+    }
+}
+
 /// M15: per-platform notification eligibility, shared by the Telegram and
 /// Facebook dispatch phases (their logic was duplicated inline in
 /// `run()`). Returns `Some(is_edited)` when the notice should be queued,
@@ -1668,6 +2081,27 @@ pub(crate) fn platform_notification(
 ///
 /// O5: `attachments_json` is computed once by the caller (`run()`),
 /// not re-serialized here.
+/// Compare stored and current attachment JSON arrays, re-normalizing stored
+/// URLs so rows saved with `?v=` cache-buster params (Dec 2026 flood) match
+/// their clean equivalents and silently re-baseline instead of firing a false
+/// `[EDITED]` alert.
+fn attachments_equivalent(stored_json: &str, current_json: &str) -> bool {
+    if stored_json == current_json {
+        return true;
+    }
+    let Ok(stored_urls) = serde_json::from_str::<Vec<String>>(stored_json) else {
+        return false;
+    };
+    let mut normalized: Vec<String> = stored_urls
+        .iter()
+        .map(|url| normalize_aiub_url(url, BASE_URL, true))
+        .filter(|url| !url.is_empty())
+        .collect();
+    normalized.sort_unstable();
+    normalized.dedup();
+    serde_json::to_string(&normalized).is_ok_and(|re_encoded| re_encoded == current_json)
+}
+
 pub(crate) fn silent_sync_flags(
     row: &NoticeRow,
     listing_title: &str,
@@ -1697,7 +2131,7 @@ pub(crate) fn silent_sync_flags(
 
     let metadata_or_mojibake_backfill = listing_unchanged
         && clean_mojibake_eq(&row.body_text, &item.body_text)
-        && row.attachments_json == attachments_json;
+        && attachments_equivalent(&row.attachments_json, attachments_json);
 
     let sticky_header_rebaseline =
         matched_legacy_sticky && item.detail_fetched && listing_unchanged;

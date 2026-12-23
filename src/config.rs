@@ -36,6 +36,12 @@ pub const COLD_START_SEED_INCOMPLETE_KEY: &str = "cold_start_seed_incomplete";
 // Debounce for the "0 notices parsed" admin alert (M2): a DOM break must not
 // alert on every 5-minute run.
 pub const EMPTY_LISTING_ALERT_KEY: &str = "empty_listing_last_alert_at";
+
+// Edit-flood kill switch state keys and staleness window (added after the
+// Dec 2026 cache-buster flood to pause false "[EDITED]" re-posts automatically).
+pub const EDIT_FLOOD_WINDOW_KEY: &str = "edit_flood_window";
+pub const EDIT_KILL_SWITCH_KEY: &str = "edit_kill_switch";
+pub const EDIT_FLOOD_STALE_DAYS: i64 = 14;
 pub const EMPTY_LISTING_ALERT_DEBOUNCE_HOURS: i64 = 6;
 
 pub const UNIFIED_MAX_MESSAGE_LEN: usize = 4096;
