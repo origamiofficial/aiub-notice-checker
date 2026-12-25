@@ -927,9 +927,9 @@ pub(crate) fn analyze_detail_results(
     }
 }
 
-/// Cold-start guard (M3): emptiness is measured with COUNT(*) over the
-/// whole table, not inferred from page-1 matches — a DB holding only
-/// older rows is not empty. On a COUNT failure, fall back to the page-1
+/// Cold-start guard (M3): emptiness is measured with an EXISTS check over
+/// the whole table, not inferred from page-1 matches; a DB holding only
+/// older rows is not empty. On an EXISTS failure, fall back to the page-1
 /// heuristic rather than failing the run. Returns true when this run
 /// should seed silently (empty DB and a full page of notices), or when
 /// a previous seed was incomplete (audit #1) — the flag is cleared only
@@ -943,11 +943,11 @@ async fn detect_cold_start(
     if let Ok(Some(_)) = db::get_app_state(session, COLD_START_SEED_INCOMPLETE_KEY).await {
         return true;
     }
-    let db_is_empty = match db::count_notices(session).await {
-        Ok(n) => n == 0,
+    let db_is_empty = match db::notices_exist(session).await {
+        Ok(exists) => !exists,
         Err(err) => {
             console_warn!(
-                "[Cold-Start Check Failed] COUNT(*) failed ({}); falling back to page-1 emptiness heuristic.",
+                "[Cold-Start Check Failed] EXISTS check failed ({}); falling back to page-1 emptiness heuristic.",
                 err
             );
             page1_empty
