@@ -53,18 +53,19 @@ pub async fn get_notices_by_links(
     Ok((map, metrics))
 }
 
-/// M3: true emptiness check for the cold-start seed guard. Counts every
-/// row in `notices`, not just the ones matching the current page-1 links —
-/// a DB that still holds older rows is not empty even when none of them
-/// appear on page 1 anymore.
-pub async fn count_notices(session: &D1DatabaseSession) -> Result<i64> {
+/// M3: true emptiness check for the cold-start seed guard. Checks for the
+/// existence of any row in `notices` via EXISTS so D1 reads at most one row
+/// instead of scanning the table. It checks all rows, not just the ones
+/// matching the current page-1 links; a DB that still holds older rows is
+/// not empty even when none of them appear on page 1 anymore.
+pub async fn notices_exist(session: &D1DatabaseSession) -> Result<bool> {
     #[derive(Deserialize)]
     struct CountRow {
         n: i64,
     }
-    let stmt = session.prepare("SELECT COUNT(*) AS n FROM notices");
+    let stmt = session.prepare("SELECT EXISTS(SELECT 1 FROM notices) AS n");
     let row: Option<CountRow> = stmt.first(None).await?;
-    Ok(row.map(|r| r.n).unwrap_or(0))
+    Ok(row.map(|r| r.n != 0).unwrap_or(false))
 }
 
 /// Builds a parameterized upsert statement using `worker::query!` (`&D1Database`).
