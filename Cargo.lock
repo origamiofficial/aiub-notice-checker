@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aiub-notice-checker"
-version = "6.7.1"
+version = "6.8.0"
 dependencies = [
  "chrono",
  "futures-util",
