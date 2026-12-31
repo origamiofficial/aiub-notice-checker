@@ -62,9 +62,7 @@ jobs:
 
       - name: Install worker-build
         run: |
-          if ! command -v worker-build >/dev/null 2>&1; then
-            cargo install worker-build
-          fi
+          cargo install 'worker-build@^0.10'
 
       - name: Run Rust check
         run: cargo check --target wasm32-unknown-unknown
