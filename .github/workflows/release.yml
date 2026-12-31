@@ -248,7 +248,7 @@ jobs:
         if: steps.check_changes.outputs.has_worker_changes == 'true'
         run: |
           npm install --no-save wrangler@latest
-          cargo install 'worker-build@^0.10'
+          cargo install --force 'worker-build@^0.10'
 
       - name: Scraper performance benchmark
         if: steps.check_changes.outputs.has_worker_changes == 'true'
