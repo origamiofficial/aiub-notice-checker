@@ -5,7 +5,7 @@ workers_dev = false
 preview_urls = false
 
 [build]
-command = "worker-build --release --panic-unwind"
+command = "cargo install -q 'worker-build@^0.10' && worker-build --release --panic-unwind"
 
 [triggers]
 crons = ["*/5 * * * *"]
